@@ -1,12 +1,23 @@
 ---
-# O título não aparece aqui porque depende da série: ele é criado mais abaixo
+title: "Inflação no Brasil: o IPCA em detalhe"
+subtitle: "Meta, grupos, núcleos, classificações e comparação com o IGP-M"
+date: today
+date-format: "DD/MM/YYYY"
 lang: pt-BR
 # Dois formatos: quarto render gera relatorio.html e relatorio.pdf
 format:
   html:
     embed-resources: true   # tudo em um arquivo só, fácil de enviar
+    css: estilo.css         # cores azul e ciano dos títulos e das tabelas
+    toc: true               # sumário com as seções
+    toc-title: "Seções"
+    format-links: false     # o link para o PDF fica no texto, logo abaixo
   typst:                    # o PDF é feito pelo typst, que já vem com o Quarto
     papersize: a4
+    margin:
+      x: 2cm
+      y: 2cm
+    toc: true
 jupyter: python3
 execute:
   echo: false      # esconde o código na página
@@ -14,90 +25,521 @@ execute:
 ---
 
 ```{python}
-#| tags: [parameters]
-
-# A etiqueta "parameters" (linha acima) avisa o Quarto que este valor pode ser
-# trocado na hora de gerar a página. Sem troca, vale o padrão: IPCA.
-#   quarto render relatorio.qmd -P serie:INPC
-# Antes, uma vez por terminal (PowerShell), indique o Python 3.12 e o UTF-8:
+# Para gerar a página e o PDF, rode no terminal (PowerShell), dentro desta pasta:
 #   $env:QUARTO_PYTHON = (Get-Command python).Source
 #   $env:PYTHONUTF8 = "1"
-serie = "IPCA"
-```
+#   quarto render relatorio.qmd
 
-```{python}
+import pandas as pd
 from plotnine import (
     aes,
+    coord_flip,
+    element_text,
+    facet_wrap,
+    geom_col,
     geom_hline,
     geom_line,
+    geom_ribbon,
+    geom_text,
     ggplot,
     labs,
+    scale_color_manual,
+    scale_fill_manual,
     scale_x_datetime,
+    scale_y_continuous,
+    theme,
     theme_minimal,
 )
 
-# A função está no arquivo funcoes.py, nesta mesma pasta
-from funcoes import baixar_sgs
+# As funções estão no arquivo funcoes.py, nesta mesma pasta
+from funcoes import acumular_12m, baixar_ipca_grupos, baixar_sgs
 
-# --- 1. O que muda de uma série para outra ---
-# Para ter o relatório de outra série, acrescente uma linha aqui.
-# A unidade é escrita logo depois do número: 0,36 + "% no mês"
-series = {
-    "IPCA": {"codigo": 433, "unidade": "% no mês", "fonte": "IBGE"},
-    "INPC": {"codigo": 188, "unidade": "% no mês", "fonte": "IBGE"},
-    "IGP-M": {"codigo": 189, "unidade": "% no mês", "fonte": "FGV"},
+# --- 1. Cores e aparência dos gráficos ---
+AZUL_ESCURO = "#0b2545"
+AZUL = "#1f4e79"
+CIANO = "#00a6c8"
+CIANO_CLARO = "#9fdcec"
+CINZA = "#9aa5b1"
+
+
+def tema():
+    """Aparência comum a todos os gráficos: theme_minimal com legenda embaixo."""
+    return (
+        theme_minimal()
+        + theme(
+            # Largura e altura em polegadas: 6,5 cabe no texto do PDF, e na
+            # página web a imagem se ajusta à tela. O plotnine usa este tamanho,
+            # e não o fig-width do Quarto.
+            figure_size=(6.5, 3.8),
+            legend_position="bottom",
+            plot_title=element_text(color=AZUL_ESCURO, weight="bold"),
+        )
+    )
+
+
+# --- 2. Formatar números e datas como no Brasil ---
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+         "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+
+def num(valor):
+    """4.8163 vira '4,82'."""
+    # round + 0.0 evita o "-0,00": -0.004 arredonda para -0.0, e -0.0 + 0.0 dá 0.0
+    return f"{round(valor, 2) + 0.0:.2f}".replace(".", ",")
+
+
+def pct(valor):
+    """4.8163 vira '4,82%'."""
+    return num(valor) + "%"
+
+
+def mes_ano(data):
+    """2026-11-01 vira 'novembro de 2026'."""
+    return f"{MESES[data.month - 1]} de {data.year}"
+
+
+def tabela(dados, legenda):
+    """Mostra uma tabela do pandas como tabela do documento (HTML e PDF)."""
+    print(dados.to_markdown(index=False))
+    print(f"\n: {legenda}\n")
+```
+
+```{python}
+# --- 3. Séries do SGS/Banco Central ---
+# Todas são variações mensais, em %. Cada código foi conferido na API do SGS
+# e no portal de dados abertos do BCB (dadosabertos.bcb.gov.br).
+SERIES = {
+    "IPCA": 433,
+    "IGP-M": 189,
+    # Núcleos: medidas que tiram ou suavizam os preços mais voláteis
+    "EX0": 11427,    # exclusão: sem monitorados e sem alimentação no domicílio
+    "EX3": 27839,    # exclusão: sem alimentos, energia e outros itens voláteis
+    "MS": 4466,      # médias aparadas com suavização
+    "DP": 16122,     # dupla ponderação
+    "P55": 28750,    # percentil 55
+    # Classificações do IPCA usadas pelo Banco Central
+    "Alimentação no domicílio": 27864,
+    "Bens industriais": 27863,
+    "Serviços": 10844,
 }
+NUCLEOS = ["EX0", "EX3", "MS", "DP", "P55"]
+CLASSES = ["Alimentação no domicílio", "Bens industriais", "Serviços"]
 
-# Um nome fora da lista para tudo aqui, com uma mensagem clara
-if serie not in series:
-    raise ValueError(f"Série '{serie}' não cadastrada. Use uma destas: {list(series)}")
+# Baixamos desde 2017 porque o acumulado em 12 meses precisa de 11 meses
+# anteriores: assim, o primeiro acumulado é o de dezembro de 2017.
+tabelas = []
+for nome, codigo in SERIES.items():
+    tabelas.append(
+        baixar_sgs(codigo, "01/01/2017").assign(
+            serie=nome,
+            var_12m=lambda t: acumular_12m(t["valor"]),
+        )
+    )
 
-codigo = series[serie]["codigo"]
-unidade = series[serie]["unidade"]
-fonte = series[serie]["fonte"]
+# Uma tabela longa: uma linha por série e mês, a partir de janeiro de 2018
+dados = pd.concat(tabelas, ignore_index=True).query("data >= '2018-01-01'")
 
-# --- 2. Baixar o dado e separar o último mês ---
-tabela = baixar_sgs(codigo)   # sem data de início, vem desde 01/01/2010
-ultimo = tabela.iloc[-1]      # -1 é a última linha
 
-# --- 3. Preparar os textos do parágrafo ---
-nomes_meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
-               "agosto", "setembro", "outubro", "novembro", "dezembro"]
-# As listas começam a contar do zero, por isso o mês 1 está na posição 0
-mes = f"{nomes_meses[ultimo['data'].month - 1]} de {ultimo['data'].year}"
+def ultimo(nome):
+    """Última linha (mês mais recente) de uma série."""
+    return dados.query("serie == @nome").iloc[-1]
 
-# 0.36 vira "0,36% no mês"
-valor = f"{ultimo['valor']:.2f}".replace(".", ",") + unidade
+
+ipca = ultimo("IPCA")
+igpm = ultimo("IGP-M")
+
+# --- 4. Meta de inflação (SGS 13521, um valor por ano) ---
+# O intervalo de tolerância é de 1,5 ponto para cima e para baixo em todos os
+# anos deste relatório.
+TOLERANCIA = 1.5
+meta_anual = (
+    baixar_sgs(13521, "01/01/2018")
+    .assign(ano=lambda t: t["data"].dt.year)
+    .rename(columns={"valor": "meta"})
+    [["ano", "meta"]]
+)
+
+ipca_meta = (
+    dados
+    .query("serie == 'IPCA'")
+    .assign(ano=lambda t: t["data"].dt.year)
+    # Cada mês recebe a meta do seu ano
+    .merge(meta_anual, on="ano", how="left", validate="many_to_one")
+    .assign(
+        piso=lambda t: t["meta"] - TOLERANCIA,
+        teto=lambda t: t["meta"] + TOLERANCIA,
+        fora=lambda t: (t["var_12m"] > t["teto"]) | (t["var_12m"] < t["piso"]),
+    )
+)
+meta_atual = ipca_meta.iloc[-1]
+
+# --- 5. Média dos cinco núcleos ---
+# Só calculamos a média nos meses em que os cinco núcleos têm valor
+media_nucleos = (
+    dados
+    .query("serie in @NUCLEOS")
+    .groupby("data", as_index=False)
+    .agg(valor=("valor", "mean"), var_12m=("var_12m", "mean"), n=("serie", "count"))
+    .query("n == 5")
+    .assign(serie="Média dos núcleos")
+)
+media = media_nucleos.iloc[-1]
+
+# --- 6. IPCA por grupo, do IBGE (último mês divulgado) ---
+grupos = baixar_ipca_grupos()
+geral = grupos.query("grupo == 'Índice geral'").iloc[0]
+grupos_sem_geral = grupos.query("grupo != 'Índice geral'")
+
+# Situação do IPCA em relação ao intervalo da meta, em palavras
+if meta_atual["var_12m"] > meta_atual["teto"]:
+    situacao_meta = "acima do teto"
+elif meta_atual["var_12m"] < meta_atual["piso"]:
+    situacao_meta = "abaixo do piso"
+else:
+    situacao_meta = "dentro do intervalo"
+```
+
+::: {.content-visible when-format="html"}
+Este relatório também está disponível [em PDF](relatorio.pdf).
+:::
+
+## Resumo
+
+::: {.destaque}
+Em `{python} mes_ano(ipca["data"])`, o IPCA variou **`{python} pct(ipca["valor"])`** no mês e acumulou **`{python} pct(ipca["var_12m"])`** em 12 meses, `{python} situacao_meta` da meta de `{python} pct(meta_atual["meta"])` (intervalo de `{python} pct(meta_atual["piso"])` a `{python} pct(meta_atual["teto"])`). A média dos cinco núcleos acumulou `{python} pct(media["var_12m"])` em 12 meses, e o IGP-M, `{python} pct(igpm["var_12m"])`.
+:::
+
+```{python}
+#| output: asis
+
+# Uma linha por indicador, com o último mês disponível de cada um
+linhas = []
+for nome in ["IPCA", "Média dos núcleos", *CLASSES, "IGP-M"]:
+    linha = media if nome == "Média dos núcleos" else ultimo(nome)
+    linhas.append({
+        "Indicador": nome,
+        "Mês": f"{linha['data']:%m/%Y}",
+        "No mês (%)": num(linha["valor"]),
+        "Em 12 meses (%)": num(linha["var_12m"]),
+    })
+
+tabela(pd.DataFrame(linhas), "Últimas leituras dos indicadores")
+```
+
+## IPCA em 12 meses e a meta de inflação
+
+A meta de inflação é definida pelo Conselho Monetário Nacional (CMN), e o Banco Central deve cumpri-la. Até 2024, a meta valia para o ano-calendário: o que contava era o IPCA acumulado de janeiro a dezembro. Desde 2025, a meta é contínua: o IPCA em 12 meses é verificado todo mês, e a meta é considerada descumprida quando ele fica fora do intervalo de tolerância por seis meses seguidos.
+
+No gráfico, a faixa em ciano é o intervalo de tolerância, de 1,5 ponto acima e abaixo da meta.
+
+```{python}
+(
+    ggplot(ipca_meta, aes(x="data"))
+    + geom_ribbon(aes(ymin="piso", ymax="teto"), fill=CIANO, alpha=0.18)
+    + geom_line(aes(y="meta", color="'Meta'"), linetype="dashed", size=0.8)
+    + geom_line(aes(y="var_12m", color="'IPCA em 12 meses'"), size=1.1)
+    + scale_color_manual(values={"IPCA em 12 meses": AZUL, "Meta": CIANO})
+    + scale_x_datetime(date_breaks="1 year", date_labels="%Y")
+    + labs(
+        title="IPCA acumulado em 12 meses e a meta de inflação",
+        subtitle="Em %. Faixa: intervalo de tolerância da meta",
+        x="",
+        y="% em 12 meses",
+        color="",
+        caption="Fonte: IBGE e CMN, via SGS/BCB (séries 433 e 13521). Cálculo próprio.",
+    )
+    + tema()
+)
 ```
 
 ```{python}
 #| output: asis
 
-# output: asis faz o Quarto ler o texto do print como parte do documento.
-# Assim o título no alto da página muda junto com a série.
-print(f'---\ntitle: "Relatório: {serie}"\n---\n')
+# Um resumo por ano: o IPCA em 12 meses no último mês do ano (ou no último
+# mês disponível, no ano corrente) e quantos meses ficaram fora do intervalo.
+por_ano = (
+    ipca_meta
+    .groupby("ano", as_index=False)
+    .agg(
+        mes=("data", "max"),
+        ipca_fim=("var_12m", "last"),
+        meta=("meta", "first"),
+        meses_fora=("fora", "sum"),
+    )
+    .assign(
+        situacao=lambda t: t.apply(
+            lambda linha: "Acima do teto" if linha["ipca_fim"] > linha["meta"] + TOLERANCIA
+            else "Abaixo do piso" if linha["ipca_fim"] < linha["meta"] - TOLERANCIA
+            else "Dentro do intervalo",
+            axis=1,
+        )
+    )
+)
 
-# O título da aba do navegador é outro: sem esta linha, seria "relatorio"
-print(f'<script>document.title = "Relatório: {serie}";</script>')
+tabela(
+    por_ano.assign(
+        Ano=lambda t: t["ano"].astype(str),
+        **{
+            "Mês": lambda t: t["mes"].dt.strftime("%m/%Y"),
+            "IPCA em 12 meses (%)": lambda t: t["ipca_fim"].map(num),
+            "Meta (%)": lambda t: t["meta"].map(num),
+            "Intervalo (%)": lambda t: (t["meta"] - TOLERANCIA).map(num) + " a " + (t["meta"] + TOLERANCIA).map(num),
+            "Situação": lambda t: t["situacao"],
+            "Meses fora do intervalo": lambda t: t["meses_fora"].astype(int),
+        },
+    )[["Ano", "Mês", "IPCA em 12 meses (%)", "Meta (%)", "Intervalo (%)", "Situação", "Meses fora do intervalo"]],
+    "IPCA no fim de cada ano comparado à meta",
+)
+
+anos_acima = por_ano.query("situacao == 'Acima do teto' and ano <= 2024")["ano"].astype(str).tolist()
 ```
 
-O dado mais recente do `{python} serie` é de `{python} mes`: **`{python} valor`**.
+Entre 2018 e 2024, quando a meta valia para o ano-calendário, o IPCA de dezembro ficou acima do teto em `{python} ", ".join(anos_acima[:-1]) + " e " + anos_acima[-1] if len(anos_acima) > 1 else ", ".join(anos_acima)`. A coluna de meses fora do intervalo mostra que a inflação pode sair da faixa em parte do ano e terminar dentro dela, como aconteceu em 2025.
+
+## IPCA por grupo
+
+O IBGE divide o IPCA em nove grupos de produtos e serviços. Cada grupo tem um peso, que corresponde à sua fatia no orçamento das famílias. A contribuição de um grupo é o quanto ele somou à variação do mês, e é calculada como peso × variação do grupo ÷ 100. A soma das contribuições dá, aproximadamente, a variação do índice geral.
 
 ```{python}
-#| fig-width: 9
-#| fig-height: 5
-#| fig-alt: "Gráfico de linha da série desde 2010"
-(
-    ggplot(tabela, aes(x="data", y="valor"))
-    + geom_hline(yintercept=0, color="#7f7f7f", size=0.5)
-    + geom_line(color="#1f4e79", size=0.8)
-    + scale_x_datetime(date_breaks="2 years", date_labels="%Y")
-    + labs(
-        title=f"{serie} desde 2010",
-        x="",
-        y=unidade,
-        caption=f"Fonte: {fonte}, via SGS/Banco Central (série {codigo}).",
+# Ordenamos os grupos pelo acumulado em 12 meses (o Categorical guarda a ordem)
+grupos_grafico = (
+    grupos_sem_geral
+    .sort_values("variacao_12m")
+    .assign(
+        grupo=lambda t: pd.Categorical(t["grupo"], categories=t["grupo"], ordered=True),
+        posicao=lambda t: t["variacao_12m"].map(
+            lambda v: "Acima do índice geral" if v > geral["variacao_12m"] else "Abaixo do índice geral"
+        ),
+        rotulo=lambda t: t["variacao_12m"].map(num),
     )
-    + theme_minimal()
+)
+
+(
+    ggplot(grupos_grafico, aes(x="grupo", y="variacao_12m", fill="posicao"))
+    + geom_col(width=0.7)
+    + geom_hline(yintercept=geral["variacao_12m"], color=AZUL_ESCURO, linetype="dashed")
+    + geom_text(aes(label="rotulo"), ha="left", nudge_y=0.12, size=8, color=AZUL_ESCURO)
+    + coord_flip()
+    + scale_fill_manual(values={"Acima do índice geral": CIANO, "Abaixo do índice geral": AZUL})
+    + scale_y_continuous(expand=(0, 0, 0.12, 0))
+    + labs(
+        title="IPCA por grupo em 12 meses",
+        subtitle=f"Em %, até {geral['data']:%m/%Y}. Linha tracejada: índice geral ({pct(geral['variacao_12m'])})",
+        x="",
+        y="% em 12 meses",
+        fill="",
+        caption="Fonte: IBGE, SIDRA, tabela 7060.",
+    )
+    + tema()
 )
 ```
+
+```{python}
+#| output: asis
+
+grupos_tabela = (
+    grupos_sem_geral
+    .assign(contribuicao=lambda t: t["peso"] * t["variacao_mes"] / 100)
+    .sort_values("contribuicao", ascending=False)
+)
+
+tabela(
+    grupos_tabela.assign(**{
+        "Grupo": lambda t: t["grupo"],
+        "Peso (%)": lambda t: t["peso"].map(num),
+        "No mês (%)": lambda t: t["variacao_mes"].map(num),
+        "Em 12 meses (%)": lambda t: t["variacao_12m"].map(num),
+        "Contribuição no mês (p.p.)": lambda t: t["contribuicao"].map(num),
+    })[["Grupo", "Peso (%)", "No mês (%)", "Em 12 meses (%)", "Contribuição no mês (p.p.)"]],
+    f"IPCA por grupo em {mes_ano(geral['data'])}, ordenado pela contribuição",
+)
+
+maior = grupos_tabela.iloc[0]
+soma_contribuicoes = grupos_tabela["contribuicao"].sum()
+```
+
+Em `{python} mes_ano(geral["data"])`, o grupo que mais contribuiu para o índice foi `{python} maior["grupo"]`, com `{python} num(maior["contribuicao"])` ponto percentual: a variação de `{python} pct(maior["variacao_mes"])` pesou `{python} pct(maior["peso"])` do orçamento. As contribuições somam `{python} num(soma_contribuicoes)` ponto, contra `{python} pct(geral["variacao_mes"])` do índice geral.
+
+## Núcleos de inflação
+
+O IPCA cheio inclui preços que sobem ou caem muito por motivos passageiros, como alimentos depois de uma safra ruim ou a energia em ano de pouca chuva. Os núcleos tentam medir a tendência da inflação sem esse ruído. Há duas formas de fazer isso:
+
+- **por exclusão:** tirar do cálculo os itens mais voláteis (EX0 e EX3);
+- **por suavização ou corte:** aparar os extremos ou dar menos peso aos itens que variam muito (MS, DP e P55).
+
+O gráfico mostra cada um dos cinco núcleos em ciano claro, a média deles em azul e o IPCA em ciano.
+
+```{python}
+(
+    ggplot(mapping=aes(x="data", y="var_12m"))
+    + geom_line(
+        aes(group="serie", color="'Cada núcleo'"),
+        data=dados.query("serie in @NUCLEOS"),
+        size=0.5,
+    )
+    + geom_line(aes(color="'IPCA'"), data=dados.query("serie == 'IPCA'"), size=1.1)
+    + geom_line(aes(color="'Média dos núcleos'"), data=media_nucleos, size=1.3)
+    + scale_color_manual(values={
+        "Cada núcleo": CIANO_CLARO,
+        "IPCA": CIANO,
+        "Média dos núcleos": AZUL,
+    })
+    + scale_x_datetime(date_breaks="1 year", date_labels="%Y")
+    + labs(
+        title="IPCA e núcleos de inflação em 12 meses",
+        subtitle="Em %. Núcleos: EX0, EX3, MS, DP e P55",
+        x="",
+        y="% em 12 meses",
+        color="",
+        caption="Fonte: BCB, SGS (433, 11427, 27839, 4466, 16122 e 28750). Cálculo próprio.",
+    )
+    + tema()
+)
+```
+
+```{python}
+#| output: asis
+
+DESCRICOES = {
+    "EX0": "Exclusão: sem monitorados e sem alimentação no domicílio",
+    "EX3": "Exclusão: sem alimentos, energia e outros itens voláteis",
+    "MS": "Médias aparadas com suavização",
+    "DP": "Dupla ponderação",
+    "P55": "Percentil 55",
+}
+
+linhas = []
+for nome in NUCLEOS:
+    linha = ultimo(nome)
+    linhas.append({
+        "Núcleo": nome,
+        "Como é calculado": DESCRICOES[nome],
+        "No mês (%)": num(linha["valor"]),
+        "Em 12 meses (%)": num(linha["var_12m"]),
+    })
+linhas.append({"Núcleo": "Média", "Como é calculado": "Média simples dos cinco núcleos",
+               "No mês (%)": num(media["valor"]), "Em 12 meses (%)": num(media["var_12m"])})
+linhas.append({"Núcleo": "IPCA", "Como é calculado": "Índice cheio, para comparação",
+               "No mês (%)": num(ipca["valor"]), "Em 12 meses (%)": num(ipca["var_12m"])})
+
+tabela(pd.DataFrame(linhas), f"Núcleos de inflação em {mes_ano(media['data'])}")
+
+diferenca_nucleos = ipca["var_12m"] - media["var_12m"]
+```
+
+Em 12 meses, o IPCA está `{python} num(abs(diferenca_nucleos))` ponto `{python} "acima" if diferenca_nucleos > 0 else "abaixo"` da média dos núcleos. Quando o índice cheio fica acima dos núcleos, parte da inflação vem de itens voláteis, que tendem a devolver a alta; quando fica abaixo, o recuo dos itens voláteis esconde uma pressão que continua nos demais preços.
+
+## IPCA e IGP-M em 12 meses
+
+O IGP-M, calculado pela FGV, mede outra coisa: 60% dele são preços no atacado, entre empresas, onde pesam muito as commodities e o dólar. O IPCA mede os preços pagos pelas famílias. Por isso o IGP-M sobe e cai com mais força, e as altas no atacado costumam chegar ao consumidor só em parte e com atraso.
+
+```{python}
+(
+    ggplot(dados.query("serie in ['IPCA', 'IGP-M']"), aes(x="data", y="var_12m", color="serie"))
+    + geom_hline(yintercept=0, color=CINZA, size=0.5)
+    + geom_line(size=1.1)
+    + scale_color_manual(values={"IPCA": AZUL, "IGP-M": CIANO})
+    + scale_x_datetime(date_breaks="1 year", date_labels="%Y")
+    + labs(
+        title="IPCA e IGP-M acumulados em 12 meses",
+        subtitle="Em %",
+        x="",
+        y="% em 12 meses",
+        color="",
+        caption="Fonte: IBGE e FGV, via SGS/BCB (séries 433 e 189). Cálculo próprio.",
+    )
+    + tema()
+)
+```
+
+```{python}
+#| output: asis
+
+linhas = []
+for nome in ["IPCA", "IGP-M"]:
+    serie = dados.query("serie == @nome")
+    maximo = serie.loc[serie["var_12m"].idxmax()]
+    minimo = serie.loc[serie["var_12m"].idxmin()]
+    linhas.append({
+        "Índice": nome,
+        "Último (%)": f"{num(serie.iloc[-1]['var_12m'])} ({serie.iloc[-1]['data']:%m/%Y})",
+        "Maior desde 2018 (%)": f"{num(maximo['var_12m'])} ({maximo['data']:%m/%Y})",
+        "Menor desde 2018 (%)": f"{num(minimo['var_12m'])} ({minimo['data']:%m/%Y})",
+    })
+
+tabela(pd.DataFrame(linhas), "IPCA e IGP-M em 12 meses: último valor e extremos desde 2018")
+```
+
+## Alimentos, bens industriais e serviços
+
+O Banco Central divide os preços livres do IPCA, aqueles que não dependem de contrato ou de decisão do governo, em três classificações:
+
+- **Alimentação no domicílio:** a comida comprada para consumir em casa. É a parte mais sensível a safras, clima e preços internacionais.
+- **Bens industriais:** produtos como roupas, eletrodomésticos e carros, mais ligados ao câmbio e à indústria.
+- **Serviços:** aluguel, alimentação fora de casa, cabeleireiro e outros. Como dependem muito de salários, respondem mais devagar e mostram a pressão da demanda.
+
+Em cada painel, a linha cinza é o IPCA, para comparação.
+
+```{python}
+classes = dados.query("serie in @CLASSES")
+
+# O IPCA é repetido uma vez para cada painel, com o nome da classificação
+ipca_referencia = pd.concat(
+    [dados.query("serie == 'IPCA'").assign(serie=nome) for nome in CLASSES],
+    ignore_index=True,
+)
+
+(
+    ggplot(classes, aes(x="data", y="var_12m"))
+    + geom_hline(yintercept=0, color=CINZA, size=0.4)
+    + geom_line(data=ipca_referencia, color=CINZA, size=0.7)
+    + geom_line(aes(color="serie"), size=1.1)
+    + facet_wrap("~serie", ncol=3)
+    + scale_color_manual(values={
+        "Alimentação no domicílio": CIANO,
+        "Bens industriais": AZUL,
+        "Serviços": AZUL_ESCURO,
+    })
+    + scale_x_datetime(date_breaks="2 years", date_labels="%Y")
+    + labs(
+        title="Classificações do IPCA em 12 meses",
+        subtitle="Em %. Linha cinza: IPCA",
+        x="",
+        y="% em 12 meses",
+        caption="Fonte: BCB, SGS (27864, 27863, 10844 e 433). Cálculo próprio.",
+    )
+    + tema()
+    + theme(legend_position="none", figure_size=(6.5, 4))
+)
+```
+
+```{python}
+#| output: asis
+
+linhas = []
+for nome in [*CLASSES, "IPCA"]:
+    serie = dados.query("serie == @nome")
+    linha = serie.iloc[-1]
+    um_ano_antes = serie.iloc[-13]   # o mesmo mês do ano anterior
+    linhas.append({
+        "Classificação": nome,
+        "No mês (%)": num(linha["valor"]),
+        "Em 12 meses (%)": num(linha["var_12m"]),
+        "12 meses, um ano antes (%)": num(um_ano_antes["var_12m"]),
+    })
+
+tabela(pd.DataFrame(linhas), f"Classificações do IPCA em {mes_ano(ipca['data'])}")
+
+alimentos = ultimo("Alimentação no domicílio")
+servicos = ultimo("Serviços")
+industriais = ultimo("Bens industriais")
+```
+
+Em 12 meses, a alimentação no domicílio subiu `{python} pct(alimentos["var_12m"])`, os serviços, `{python} pct(servicos["var_12m"])`, e os bens industriais, `{python} pct(industriais["var_12m"])`. Os serviços merecem atenção especial: como seus preços mudam devagar, uma alta que se instala neles costuma durar mais do que uma alta nos alimentos.
+
+## Fontes e notas
+
+- **IPCA, por grupo:** IBGE, SIDRA, [tabela 7060](https://sidra.ibge.gov.br/tabela/7060), variáveis 63 (variação no mês), 2265 (acumulada em 12 meses) e 66 (peso).
+- **Séries mensais:** Banco Central, [SGS](https://www3.bcb.gov.br/sgspub/), consultadas pela API. IPCA (433), IGP-M (189), meta de inflação (13521), núcleos EX0 (11427), EX3 (27839), MS (4466), DP (16122) e P55 (28750), alimentação no domicílio (27864), bens industriais (27863) e serviços (10844).
+- **Meta de inflação:** Banco Central, [histórico das metas](https://www.bcb.gov.br/controleinflacao/historicometas).
+- **Cálculos próprios:** os acumulados em 12 meses multiplicam os fatores das variações mensais; a média dos núcleos é a média simples dos cinco. Como as variações mensais chegam arredondadas em duas casas, o acumulado pode diferir do oficial em 0,01 ponto (dezembro de 2022: 5,78% aqui, 5,79% no IBGE).
