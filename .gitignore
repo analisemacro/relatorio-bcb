@@ -1,0 +1,14 @@
+# Senhas e chaves: nunca vão para o GitHub
+.env
+
+# Temporários do Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+
+# Temporários do Quarto
+.quarto/
+*_files/
+*.quarto_ipynb
+/.luarc.json

@@ -1,0 +1,103 @@
+---
+# O título não aparece aqui porque depende da série: ele é criado mais abaixo
+lang: pt-BR
+# Dois formatos: quarto render gera relatorio.html e relatorio.pdf
+format:
+  html:
+    embed-resources: true   # tudo em um arquivo só, fácil de enviar
+  typst:                    # o PDF é feito pelo typst, que já vem com o Quarto
+    papersize: a4
+jupyter: python3
+execute:
+  echo: false      # esconde o código na página
+  warning: false   # esconde os avisos
+---
+
+```{python}
+#| tags: [parameters]
+
+# A etiqueta "parameters" (linha acima) avisa o Quarto que este valor pode ser
+# trocado na hora de gerar a página. Sem troca, vale o padrão: IPCA.
+#   quarto render relatorio.qmd -P serie:INPC
+# Antes, uma vez por terminal (PowerShell), indique o Python 3.12 e o UTF-8:
+#   $env:QUARTO_PYTHON = (Get-Command python).Source
+#   $env:PYTHONUTF8 = "1"
+serie = "IPCA"
+```
+
+```{python}
+from plotnine import (
+    aes,
+    geom_hline,
+    geom_line,
+    ggplot,
+    labs,
+    scale_x_datetime,
+    theme_minimal,
+)
+
+# A função está no arquivo funcoes.py, nesta mesma pasta
+from funcoes import baixar_sgs
+
+# --- 1. O que muda de uma série para outra ---
+# Para ter o relatório de outra série, acrescente uma linha aqui.
+# A unidade é escrita logo depois do número: 0,36 + "% no mês"
+series = {
+    "IPCA": {"codigo": 433, "unidade": "% no mês", "fonte": "IBGE"},
+    "INPC": {"codigo": 188, "unidade": "% no mês", "fonte": "IBGE"},
+    "IGP-M": {"codigo": 189, "unidade": "% no mês", "fonte": "FGV"},
+}
+
+# Um nome fora da lista para tudo aqui, com uma mensagem clara
+if serie not in series:
+    raise ValueError(f"Série '{serie}' não cadastrada. Use uma destas: {list(series)}")
+
+codigo = series[serie]["codigo"]
+unidade = series[serie]["unidade"]
+fonte = series[serie]["fonte"]
+
+# --- 2. Baixar o dado e separar o último mês ---
+tabela = baixar_sgs(codigo)   # sem data de início, vem desde 01/01/2010
+ultimo = tabela.iloc[-1]      # -1 é a última linha
+
+# --- 3. Preparar os textos do parágrafo ---
+nomes_meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
+               "agosto", "setembro", "outubro", "novembro", "dezembro"]
+# As listas começam a contar do zero, por isso o mês 1 está na posição 0
+mes = f"{nomes_meses[ultimo['data'].month - 1]} de {ultimo['data'].year}"
+
+# 0.36 vira "0,36% no mês"
+valor = f"{ultimo['valor']:.2f}".replace(".", ",") + unidade
+```
+
+```{python}
+#| output: asis
+
+# output: asis faz o Quarto ler o texto do print como parte do documento.
+# Assim o título no alto da página muda junto com a série.
+print(f'---\ntitle: "Relatório: {serie}"\n---\n')
+
+# O título da aba do navegador é outro: sem esta linha, seria "relatorio"
+print(f'<script>document.title = "Relatório: {serie}";</script>')
+```
+
+O dado mais recente do `{python} serie` é de `{python} mes`: **`{python} valor`**.
+
+```{python}
+#| fig-width: 9
+#| fig-height: 5
+#| fig-alt: "Gráfico de linha da série desde 2010"
+(
+    ggplot(tabela, aes(x="data", y="valor"))
+    + geom_hline(yintercept=0, color="#7f7f7f", size=0.5)
+    + geom_line(color="#1f4e79", size=0.8)
+    + scale_x_datetime(date_breaks="2 years", date_labels="%Y")
+    + labs(
+        title=f"{serie} desde 2010",
+        x="",
+        y=unidade,
+        caption=f"Fonte: {fonte}, via SGS/Banco Central (série {codigo}).",
+    )
+    + theme_minimal()
+)
+```
